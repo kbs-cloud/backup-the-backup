@@ -1,0 +1,18 @@
+{
+    "SyncJobs": [
+        {
+            "SourceName": "Test backup",
+            "SourcePath": "I:\\repos\\backup-the-backup",
+            "DestinationPath": "I:\\temp-backup\\test1",
+            "ExcludeDirs": [
+                ".*",
+                ".canary"
+            ]
+        },
+        {
+            "SourceName": "Test backup 2",
+            "SourcePath": "I:\\repos\\backup-the-backup",
+            "DestinationPath": "I:\\temp-backup\\test2"
+        }
+    ]
+}
