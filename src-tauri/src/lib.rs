@@ -95,6 +95,16 @@ pub fn run() {
     let headless_run = std::env::args().any(|arg| arg == "--run-backup");
 
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--run-backup") {
+                let app_clone = app.clone();
+                std::thread::spawn(move || {
+                    let _ = sync::execute_backup(&app_clone, None);
+                });
+            } else {
+                show_main_window(app);
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
