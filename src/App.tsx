@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import {
@@ -8,6 +9,7 @@ import {
   Play,
   Plus,
   FolderOpen,
+  GripVertical,
   Trash2,
   Edit3,
   Clock,
@@ -32,26 +34,16 @@ import type {
   ScheduleStatus,
   SyncJob,
 } from "./types";
+import {
+  emptyJob,
+  findDropZoneAt,
+  folderBasename,
+  type DropTarget,
+  type PathInfo,
+} from "./utils";
 import "./App.css";
 
 type Tab = "jobs" | "schedule" | "logs";
-
-const emptyJob = (): SyncJob => ({
-  id: crypto.randomUUID(),
-  SourceName: "",
-  SourcePath: "",
-  DestinationPath: "",
-  ExcludeDirs: [],
-  ExcludeFiles: [],
-  enabled: true,
-});
-
-function parseCsvList(value: string): string[] {
-  return value
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
 
 export function App() {
   const [tab, setTab] = useState<Tab>("jobs");
@@ -70,11 +62,24 @@ export function App() {
   const [liveLogs, setLiveLogs] = useState<RunLogEntry[]>([]);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
 
-  const [editingJob, setEditingJob] = useState<SyncJob | null>(null);
-  const [excludeDirsText, setExcludeDirsText] = useState("");
-  const [excludeFilesText, setExcludeFilesText] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
+
+  const [osDragActive, setOsDragActive] = useState(false);
+  const [hoveredDropTarget, setHoveredDropTarget] = useState<DropTarget | null>(null);
+
+  const [draggingJobIndex, setDraggingJobIndex] = useState<number | null>(null);
+  const [dropJobIndex, setDropJobIndex] = useState<number | null>(null);
+  const dropJobIndexRef = useRef<number | null>(null);
+
+  const stateRef = useRef({
+    config,
+    tab,
+  });
+  stateRef.current = {
+    config,
+    tab,
+  };
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -118,12 +123,153 @@ export function App() {
       setHistory((prev) => [e.payload, ...prev].slice(0, 25));
     });
 
+    const unlistenConfig = listen<AppConfig>("config-updated", (e) => {
+      setConfig(e.payload);
+    });
+
     return () => {
       unlistenLog.then((f) => f());
       unlistenProgress.then((f) => f());
       unlistenFinished.then((f) => f());
+      unlistenConfig.then((f) => f());
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const unlistenPromise = getCurrentWebview().onDragDropEvent(async (event) => {
+      if (!active) return;
+      const payload = event.payload;
+
+      if (payload.type === "enter" || payload.type === "over") {
+        setOsDragActive(true);
+        setHoveredDropTarget(findDropZoneAt(payload.position));
+        return;
+      }
+
+      if (payload.type === "leave") {
+        setOsDragActive(false);
+        setHoveredDropTarget(null);
+        return;
+      }
+
+      if (payload.type === "drop") {
+        const target = findDropZoneAt(payload.position);
+        setOsDragActive(false);
+        setHoveredDropTarget(null);
+
+        if (!target || payload.paths.length === 0) return;
+
+        try {
+          const inspected = await invoke<PathInfo[]>("inspect_paths", {
+            paths: payload.paths,
+          });
+          const dirs = inspected.filter((p) => p.is_dir).map((p) => p.path);
+          const { config: curConfig } = stateRef.current;
+
+          if ((target.zone === "job-src" || target.zone === "job-dst") && target.jobId) {
+            if (!curConfig) return;
+            if (dirs.length === 0) {
+              setErrorMsg("Please drop a folder (not a file) onto a job's Source or Destination.");
+              return;
+            }
+            const picked = dirs[0];
+            setErrorMsg(null);
+            const nextJobs = curConfig.SyncJobs.map((j) =>
+              j.id === target.jobId
+                ? {
+                    ...j,
+                    [target.zone === "job-src" ? "SourcePath" : "DestinationPath"]: picked,
+                  }
+                : j
+            );
+            await persistConfig({ ...curConfig, SyncJobs: nextJobs });
+            return;
+          }
+
+          if (target.zone === "new-job-src") {
+            if (dirs.length === 0) {
+              setErrorMsg("Please drop a folder to create a new sync job.");
+              return;
+            }
+            const picked = dirs[0];
+            setErrorMsg(null);
+            setTab("jobs");
+            const draft = emptyJob();
+            draft.SourcePath = picked;
+            draft.SourceName = folderBasename(picked);
+            await invoke("open_job_editor_window", { job: draft });
+          }
+        } catch (err) {
+          setErrorMsg(String(err));
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      unlistenPromise.then((f) => f());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (draggingJobIndex === null) return;
+
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "grabbing";
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const cards = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-job-card-index]")
+      );
+      if (cards.length === 0) return;
+
+      let targetIdx = cards.length - 1;
+      for (let i = 0; i < cards.length; i++) {
+        const rect = cards[i].getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (e.clientY < midY) {
+          targetIdx = i;
+          break;
+        }
+        if (i === cards.length - 1) {
+          targetIdx = cards.length - 1;
+        }
+      }
+
+      dropJobIndexRef.current = targetIdx;
+      setDropJobIndex(targetIdx);
+    };
+
+    const handlePointerUp = () => {
+      const fromIdx = draggingJobIndex;
+      const toIdx = dropJobIndexRef.current;
+      const curConfig = stateRef.current.config;
+
+      setDraggingJobIndex(null);
+      setDropJobIndex(null);
+      dropJobIndexRef.current = null;
+
+      if (curConfig && toIdx !== null && fromIdx !== toIdx) {
+        const nextJobs = [...curConfig.SyncJobs];
+        const [moved] = nextJobs.splice(fromIdx, 1);
+        nextJobs.splice(toIdx, 0, moved);
+        persistConfig({ ...curConfig, SyncJobs: nextJobs });
+      }
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerUp);
+
+    return () => {
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerUp);
+    };
+  }, [draggingJobIndex]);
 
   async function persistConfig(next: AppConfig) {
     setConfig(next);
@@ -153,41 +299,12 @@ export function App() {
     }
   }
 
-  function openJobEditor(job?: SyncJob) {
-    const target = job ? { ...job } : emptyJob();
-    setEditingJob(target);
-    setExcludeDirsText(target.ExcludeDirs.join(", "));
-    setExcludeFilesText(target.ExcludeFiles.join(", "));
-  }
-
-  async function pickFolder(field: "SourcePath" | "DestinationPath") {
-    if (!editingJob) return;
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string") {
-      setEditingJob({ ...editingJob, [field]: selected });
+  async function openJobEditor(job?: SyncJob) {
+    try {
+      await invoke("open_job_editor_window", { job: job ?? null });
+    } catch (err) {
+      setErrorMsg(String(err));
     }
-  }
-
-  async function saveJobModal(e: React.FormEvent) {
-    e.preventDefault();
-    if (!config || !editingJob) return;
-
-    const updatedJob: SyncJob = {
-      ...editingJob,
-      SourceName: editingJob.SourceName.trim() || "Untitled Job",
-      SourcePath: editingJob.SourcePath.trim(),
-      DestinationPath: editingJob.DestinationPath.trim(),
-      ExcludeDirs: parseCsvList(excludeDirsText),
-      ExcludeFiles: parseCsvList(excludeFilesText),
-    };
-
-    const exists = config.SyncJobs.some((j) => j.id === updatedJob.id);
-    const nextJobs = exists
-      ? config.SyncJobs.map((j) => (j.id === updatedJob.id ? updatedJob : j))
-      : [...config.SyncJobs, updatedJob];
-
-    await persistConfig({ ...config, SyncJobs: nextJobs });
-    setEditingJob(null);
   }
 
   async function deleteJob(id: string) {
@@ -419,8 +536,20 @@ export function App() {
             </div>
 
             {!config || config.SyncJobs.length === 0 ? (
-              <div className="card empty-state">
+              <div
+                className={`card empty-state drop-zone ${
+                  osDragActive ? "drop-zone-ready" : ""
+                } ${
+                  hoveredDropTarget?.zone === "new-job-src"
+                    ? "drop-zone-active"
+                    : ""
+                }`}
+                data-drop-zone="new-job-src"
+              >
                 <p>No sync jobs configured yet.</p>
+                <p className="drop-hint">
+                  Drag and drop a source folder here, or click below to create a job.
+                </p>
                 <button
                   className="btn btn-primary"
                   onClick={() => openJobEditor()}
@@ -429,96 +558,170 @@ export function App() {
                 </button>
               </div>
             ) : (
-              config.SyncJobs.map((job, index) => (
+              <>
+                {config.SyncJobs.map((job, index) => {
+                  const isDragging = draggingJobIndex === index;
+                  const isDropBefore =
+                    draggingJobIndex !== null &&
+                    dropJobIndex === index &&
+                    dropJobIndex < draggingJobIndex;
+                  const isDropAfter =
+                    draggingJobIndex !== null &&
+                    dropJobIndex === index &&
+                    dropJobIndex > draggingJobIndex;
+
+                  return (
+                    <div
+                      key={job.id}
+                      data-job-card-index={index}
+                      className={`card job-card ${job.enabled ? "" : "disabled"} ${
+                        isDragging ? "is-dragging" : ""
+                      } ${isDropBefore ? "drop-before" : ""} ${
+                        isDropAfter ? "drop-after" : ""
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        className="drag-handle"
+                        title="Drag to reorder job"
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.preventDefault();
+                          dropJobIndexRef.current = index;
+                          setDraggingJobIndex(index);
+                          setDropJobIndex(index);
+                        }}
+                      >
+                        <GripVertical size={16} />
+                      </button>
+
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="job-title-row">
+                          <span className="badge badge-muted">#{index + 1}</span>
+                          <input
+                            type="checkbox"
+                            checked={job.enabled}
+                            onChange={() => toggleJobEnabled(job.id)}
+                            title="Enable or disable this job"
+                          />
+                          <span className="job-title">{job.SourceName}</span>
+                          {!job.enabled && (
+                            <span className="badge badge-muted">Disabled</span>
+                          )}
+                        </div>
+
+                        <div className="job-paths">
+                          <div
+                            className={`path-line path-drop-target ${
+                              osDragActive ? "drop-zone-ready" : ""
+                            } ${
+                              hoveredDropTarget?.zone === "job-src" &&
+                              hoveredDropTarget?.jobId === job.id
+                                ? "drop-zone-active"
+                                : ""
+                            }`}
+                            data-drop-zone="job-src"
+                            data-job-id={job.id}
+                            title="Drop a folder here to update Source"
+                          >
+                            <span className="path-label">SRC</span>
+                            <span>{job.SourcePath}</span>
+                          </div>
+                          <div
+                            className={`path-line path-drop-target ${
+                              osDragActive ? "drop-zone-ready" : ""
+                            } ${
+                              hoveredDropTarget?.zone === "job-dst" &&
+                              hoveredDropTarget?.jobId === job.id
+                                ? "drop-zone-active"
+                                : ""
+                            }`}
+                            data-drop-zone="job-dst"
+                            data-job-id={job.id}
+                            title="Drop a folder here to update Destination"
+                          >
+                            <span className="path-label">DST</span>
+                            <span>{job.DestinationPath}</span>
+                          </div>
+                        </div>
+
+                        {(job.ExcludeDirs.length > 0 ||
+                          job.ExcludeFiles.length > 0) && (
+                          <div className="chips">
+                            {job.ExcludeDirs.map((d) => (
+                              <span key={`d-${d}`} className="chip">
+                                Exclude dir: {d}
+                              </span>
+                            ))}
+                            {job.ExcludeFiles.map((f) => (
+                              <span key={`f-${f}`} className="chip">
+                                Exclude file: {f}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="toolbar-group">
+                        <button
+                          className="btn btn-sm"
+                          disabled={index === 0}
+                          onClick={() => moveJob(index, -1)}
+                          title="Move job up"
+                        >
+                          <ArrowUp size={13} />
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={index === config.SyncJobs.length - 1}
+                          onClick={() => moveJob(index, 1)}
+                          title="Move job down"
+                        >
+                          <ArrowDown size={13} />
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={progress.running}
+                          onClick={() => handleRunBackup(job.id)}
+                          title="Run only this job"
+                        >
+                          <Play size={13} /> Run
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => openJobEditor(job)}
+                          title="Edit job"
+                        >
+                          <Edit3 size={13} />
+                        </button>
+                        <button
+                          className="btn btn-sm btn-danger"
+                          onClick={() => deleteJob(job.id)}
+                          title="Delete job"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
                 <div
-                  key={job.id}
-                  className={`card job-card ${job.enabled ? "" : "disabled"}`}
+                  className={`new-job-drop-banner drop-zone ${
+                    osDragActive ? "drop-zone-ready" : ""
+                  } ${
+                    hoveredDropTarget?.zone === "new-job-src"
+                      ? "drop-zone-active"
+                      : ""
+                  }`}
+                  data-drop-zone="new-job-src"
                 >
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div className="job-title-row">
-                      <span className="badge badge-muted">#{index + 1}</span>
-                      <input
-                        type="checkbox"
-                        checked={job.enabled}
-                        onChange={() => toggleJobEnabled(job.id)}
-                        title="Enable or disable this job"
-                      />
-                      <span className="job-title">{job.SourceName}</span>
-                      {!job.enabled && (
-                        <span className="badge badge-muted">Disabled</span>
-                      )}
-                    </div>
-
-                    <div className="job-paths">
-                      <div className="path-line">
-                        <span className="path-label">SRC</span>
-                        <span>{job.SourcePath}</span>
-                      </div>
-                      <div className="path-line">
-                        <span className="path-label">DST</span>
-                        <span>{job.DestinationPath}</span>
-                      </div>
-                    </div>
-
-                    {(job.ExcludeDirs.length > 0 ||
-                      job.ExcludeFiles.length > 0) && (
-                      <div className="chips">
-                        {job.ExcludeDirs.map((d) => (
-                          <span key={`d-${d}`} className="chip">
-                            Exclude dir: {d}
-                          </span>
-                        ))}
-                        {job.ExcludeFiles.map((f) => (
-                          <span key={`f-${f}`} className="chip">
-                            Exclude file: {f}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="toolbar-group">
-                    <button
-                      className="btn btn-sm"
-                      disabled={index === 0}
-                      onClick={() => moveJob(index, -1)}
-                      title="Move job up"
-                    >
-                      <ArrowUp size={13} />
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      disabled={index === config.SyncJobs.length - 1}
-                      onClick={() => moveJob(index, 1)}
-                      title="Move job down"
-                    >
-                      <ArrowDown size={13} />
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      disabled={progress.running}
-                      onClick={() => handleRunBackup(job.id)}
-                      title="Run only this job"
-                    >
-                      <Play size={13} /> Run
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => openJobEditor(job)}
-                      title="Edit job"
-                    >
-                      <Edit3 size={13} />
-                    </button>
-                    <button
-                      className="btn btn-sm btn-danger"
-                      onClick={() => deleteJob(job.id)}
-                      title="Delete job"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
+                  <FolderOpen size={16} />
+                  <span>
+                    Drop a folder here to create a new Sync Job (or drop directly onto a job's SRC / DST above)
+                  </span>
                 </div>
-              ))
+              </>
             )}
           </>
         )}
@@ -796,111 +999,6 @@ export function App() {
           </>
         )}
       </main>
-
-      {editingJob && (
-        <div className="modal-backdrop">
-          <form className="modal" onSubmit={saveJobModal}>
-            <h2>
-              {config?.SyncJobs.some((j) => j.id === editingJob.id)
-                ? "Edit Sync Job"
-                : "New Sync Job"}
-            </h2>
-
-            <div className="form-group">
-              <label>Job Name</label>
-              <input
-                className="input"
-                required
-                placeholder="e.g. Photos to External HDD"
-                value={editingJob.SourceName}
-                onChange={(e) =>
-                  setEditingJob({ ...editingJob, SourceName: e.target.value })
-                }
-              />
-            </div>
-
-            <div className="form-group">
-              <label>Source Folder</label>
-              <div className="input-row">
-                <input
-                  className="input"
-                  required
-                  placeholder="C:\Users\..."
-                  value={editingJob.SourcePath}
-                  onChange={(e) =>
-                    setEditingJob({ ...editingJob, SourcePath: e.target.value })
-                  }
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => pickFolder("SourcePath")}
-                >
-                  <FolderOpen size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="form-group">
-              <label>Destination Folder</label>
-              <div className="input-row">
-                <input
-                  className="input"
-                  required
-                  placeholder="E:\Backups\..."
-                  value={editingJob.DestinationPath}
-                  onChange={(e) =>
-                    setEditingJob({
-                      ...editingJob,
-                      DestinationPath: e.target.value,
-                    })
-                  }
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => pickFolder("DestinationPath")}
-                >
-                  <FolderOpen size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="form-group">
-              <label>Exclude Directories (comma-separated)</label>
-              <input
-                className="input"
-                placeholder=".*, .canary, node_modules"
-                value={excludeDirsText}
-                onChange={(e) => setExcludeDirsText(e.target.value)}
-              />
-            </div>
-
-            <div className="form-group">
-              <label>Exclude Files (comma-separated)</label>
-              <input
-                className="input"
-                placeholder="*.tmp, Thumbs.db"
-                value={excludeFilesText}
-                onChange={(e) => setExcludeFilesText(e.target.value)}
-              />
-            </div>
-
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setEditingJob(null)}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="btn btn-primary">
-                Save Job
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 }

@@ -5,12 +5,41 @@ mod sync;
 
 use std::fs;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, UserAttentionType, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
-use models::{AppConfig, RunSummary, ScheduleStatus};
+use models::{AppConfig, RunSummary, ScheduleStatus, SyncJob};
+
+struct EditorDraftState(Mutex<Option<SyncJob>>);
+
+#[derive(serde::Serialize)]
+struct PathInfo {
+    path: String,
+    is_dir: bool,
+    is_file: bool,
+}
+
+#[tauri::command]
+fn inspect_paths(paths: Vec<String>) -> Vec<PathInfo> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let meta = fs::metadata(&p);
+            let (is_dir, is_file) = match meta {
+                Ok(m) => (m.is_dir(), m.is_file()),
+                Err(_) => (false, false),
+            };
+            PathInfo {
+                path: p,
+                is_dir,
+                is_file,
+            }
+        })
+        .collect()
+}
 
 #[tauri::command]
 fn get_config(app: AppHandle) -> Result<AppConfig, String> {
@@ -19,7 +48,103 @@ fn get_config(app: AppHandle) -> Result<AppConfig, String> {
 
 #[tauri::command]
 fn save_config(app: AppHandle, new_config: AppConfig) -> Result<(), String> {
-    config::save_config(&app, &new_config)
+    config::save_config(&app, &new_config)?;
+    let _ = app.emit("config-updated", &new_config);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_editor_job(state: State<'_, EditorDraftState>) -> Option<SyncJob> {
+    state.0.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+async fn open_job_editor_window(
+    app: AppHandle,
+    state: State<'_, EditorDraftState>,
+    job: Option<SyncJob>,
+) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("job-editor") {
+        let should_replace = if let Some(ref incoming) = job {
+            let current_id = state
+                .0
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|j| j.id.clone()));
+            current_id.as_deref() != Some(incoming.id.as_str())
+        } else {
+            false
+        };
+
+        if should_replace {
+            if let Ok(mut guard) = state.0.lock() {
+                *guard = job.clone();
+            }
+            let title = if job.is_some() { "Edit Sync Job" } else { "New Sync Job" };
+            let _ = existing.set_title(title);
+            let _ = existing.emit("editor-load-job", job);
+        }
+
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = existing.request_user_attention(Some(UserAttentionType::Informational));
+        return Ok(());
+    }
+
+    let title = if job.is_some() {
+        "Edit Sync Job"
+    } else {
+        "New Sync Job"
+    };
+
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = job;
+    }
+
+    let popup_w = 580.0;
+    let popup_h = 560.0;
+
+    let mut builder = WebviewWindowBuilder::new(
+        &app,
+        "job-editor",
+        WebviewUrl::App("index.html".into()),
+    )
+    .title(title)
+    .inner_size(popup_w, popup_h)
+    .min_inner_size(460.0, 480.0)
+    .resizable(true)
+    .initialization_script("window.__IS_JOB_EDITOR__ = true;");
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        builder = builder
+            .parent(&main_win)
+            .map_err(|e| format!("Failed to set parent window: {e}"))?;
+
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            main_win.outer_position(),
+            main_win.outer_size(),
+            main_win.scale_factor(),
+        ) {
+            let main_x = pos.x as f64 / scale;
+            let main_y = pos.y as f64 / scale;
+            let main_w = size.width as f64 / scale;
+            let main_h = size.height as f64 / scale;
+            let x = main_x + (main_w - popup_w) / 2.0;
+            let y = main_y + (main_h - popup_h) / 2.0;
+            builder = builder.position(x, y);
+        } else {
+            builder = builder.center();
+        }
+    } else {
+        builder = builder.center();
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed to open job editor window: {e}"))?;
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -95,6 +220,7 @@ pub fn run() {
     let headless_run = std::env::args().any(|arg| arg == "--run-backup");
 
     let builder = tauri::Builder::default()
+        .manage(EditorDraftState(Mutex::new(None)))
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|a| a == "--run-backup") {
                 let app_clone = app.clone();
@@ -125,6 +251,9 @@ pub fn run() {
             get_schedule_status,
             register_schedule,
             remove_schedule,
+            inspect_paths,
+            get_editor_job,
+            open_job_editor_window,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -190,14 +319,19 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                let minimize = config::load_config(app)
-                    .map(|c| c.minimize_to_tray)
-                    .unwrap_or(true);
-                if minimize {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let app = window.app_handle();
+                    let minimize = config::load_config(app)
+                        .map(|c| c.minimize_to_tray)
+                        .unwrap_or(true);
+                    if minimize {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        if let Some(editor) = app.get_webview_window("job-editor") {
+                            let _ = editor.close();
+                        }
+                    }
                 }
             }
         });
